@@ -1,0 +1,12 @@
+module RTI {
+    module Protobuf {
+        @nested
+        struct MessagePayload {
+            sequence<octet> data;
+        };
+
+        struct Message {
+            MessagePayload payload;
+        };
+    };
+};

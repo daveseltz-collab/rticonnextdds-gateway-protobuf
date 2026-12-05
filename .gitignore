@@ -1,0 +1,14 @@
+build/
+install/
+out/
+.vs/
+.vscode/
+*.user
+*.suo
+*.pdb
+*.obj
+*.exp
+*.ilk
+*.pbdesc
+__pycache__/
+doc/_build/
