@@ -1,3 +1,10 @@
+/**
+ * @file ProtobufTransformationPlugin.cpp
+ * @brief RTI Routing Service TransformationPlugin implementation bridging
+ *        structured DDS DynamicData types and byte-envelope payloads using
+ *        Protocol Buffers v3 reflection.
+ */
+
 #include "ProtobufTransformationPlugin.hpp"
 #include "ProtobufDynamicDataConverter.hpp"
 
@@ -20,40 +27,43 @@ using dds::sub::SampleInfo;
 using rti::gateway::protobuf::ProtobufDynamicDataConverter;
 using rti::gateway::protobuf::WireFormat;
 
-std::string to_lower(std::string s)
+std::string to_lowercase(std::string text)
 {
-    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
-        return static_cast<char>(std::tolower(c));
+    std::transform(text.begin(), text.end(), text.begin(), [](unsigned char ch) {
+        return static_cast<char>(std::tolower(ch));
     });
-    return s;
+    return text;
 }
 
 std::string get_required_property(
         const rti::routing::PropertySet& properties,
-        const char* name)
+        const char* property_name)
 {
-    const auto it = properties.find(name);
-    if (it == properties.end() || it->second.empty()) {
+    const auto found = properties.find(property_name);
+    if (found == properties.end() || found->second.empty()) {
         throw std::invalid_argument(
-                std::string("Missing required transformation property: ") + name);
+                std::string("Missing required transformation property: ") + property_name);
     }
-    return it->second;
+    return found->second;
 }
 
 std::string get_optional_property(
         const rti::routing::PropertySet& properties,
-        const char* name,
-        const std::string& fallback = {})
+        const char* property_name,
+        const std::string& default_value = {})
 {
-    const auto it = properties.find(name);
-    return it == properties.end() ? fallback : it->second;
+    const auto found = properties.find(property_name);
+    return found == properties.end() ? default_value : found->second;
 }
 
 enum class TransformDirection {
-    Serialize,
-    Deserialize
+    Serialize,   ///< Structured DDS DynamicData -> Protobuf bytes in envelope buffer_member.
+    Deserialize  ///< Protobuf bytes in envelope buffer_member -> Structured DDS DynamicData.
 };
 
+/**
+ * @brief Per-route transformation instance configured via `<transformation>` XML properties.
+ */
 class ProtobufTransformation : public rti::routing::transf::DynamicDataTransformation {
 public:
     ProtobufTransformation(
@@ -61,105 +71,108 @@ public:
             const rti::routing::TypeInfo& output_type_info,
             const rti::routing::PropertySet& properties)
         : output_type_(output_type_info.dynamic_type()),
-          buffer_member_(get_required_property(properties, "buffer_member"))
+          buffer_member_path_(get_required_property(properties, "buffer_member"))
     {
-        const auto mode_str = to_lower(get_required_property(properties, "transform_type"));
-        if (mode_str == "serialize") {
+        const auto transform_mode = to_lowercase(get_required_property(properties, "transform_type"));
+        if (transform_mode == "serialize") {
             direction_ = TransformDirection::Serialize;
-        } else if (mode_str == "deserialize") {
+        } else if (transform_mode == "deserialize") {
             direction_ = TransformDirection::Deserialize;
         } else {
             throw std::invalid_argument(
-                    "Invalid transform_type '" + mode_str +
+                    "Invalid transform_type '" + transform_mode +
                     "' (expected 'serialize' or 'deserialize')");
         }
 
-        const auto format_str = to_lower(get_optional_property(properties, "wire_format", "binary"));
-        WireFormat format = WireFormat::Binary;
-        if (format_str == "binary" || format_str == "protobuf") {
-            format = WireFormat::Binary;
-        } else if (format_str == "json") {
-            format = WireFormat::Json;
+        const auto wire_mode = to_lowercase(get_optional_property(properties, "wire_format", "binary"));
+        WireFormat wire_format = WireFormat::Binary;
+        if (wire_mode == "binary" || wire_mode == "protobuf") {
+            wire_format = WireFormat::Binary;
+        } else if (wire_mode == "json") {
+            wire_format = WireFormat::Json;
         } else {
             throw std::invalid_argument(
-                    "Invalid wire_format '" + format_str + "' (expected 'binary' or 'json')");
+                    "Invalid wire_format '" + wire_mode + "' (expected 'binary' or 'json')");
         }
 
         const auto descriptor_file = get_required_property(properties, "descriptor_file");
-        const std::string dds_type_name = direction_ == TransformDirection::Serialize
+        const std::string structured_dds_type = direction_ == TransformDirection::Serialize
                 ? input_type_info.type_name()
                 : output_type_info.type_name();
         auto message_type = get_optional_property(properties, "message_type");
         if (message_type.empty()) {
-            message_type = ProtobufDynamicDataConverter::derive_protobuf_type_name(dds_type_name);
+            message_type = ProtobufDynamicDataConverter::derive_protobuf_type_name(structured_dds_type);
         }
 
         converter_ = std::make_unique<ProtobufDynamicDataConverter>(
                 descriptor_file,
                 message_type,
-                format);
+                wire_format);
     }
 
     void transform(
-            std::vector<DynamicData*>& output_sample_seq,
-            std::vector<SampleInfo*>& output_info_seq,
-            const std::vector<DynamicData*>& input_sample_seq,
-            const std::vector<SampleInfo*>& input_info_seq) override
+            std::vector<DynamicData*>& output_samples,
+            std::vector<SampleInfo*>& output_infos,
+            const std::vector<DynamicData*>& input_samples,
+            const std::vector<SampleInfo*>& input_infos) override
     {
-        output_sample_seq.reserve(input_sample_seq.size());
-        output_info_seq.reserve(input_info_seq.size());
+        output_samples.reserve(input_samples.size());
+        output_infos.reserve(input_infos.size());
 
-        for (std::size_t i = 0; i < input_sample_seq.size(); ++i) {
-            const auto* in_sample = input_sample_seq[i];
-            const auto* in_info = i < input_info_seq.size() ? input_info_seq[i] : nullptr;
+        for (std::size_t index = 0; index < input_samples.size(); ++index) {
+            const auto* input_sample = input_samples[index];
+            const auto* input_info = index < input_infos.size() ? input_infos[index] : nullptr;
 
-            auto out_sample = std::make_unique<DynamicData>(output_type_);
-            auto out_info = in_info != nullptr
-                    ? std::make_unique<SampleInfo>(*in_info)
+            auto output_sample = std::make_unique<DynamicData>(output_type_);
+            auto output_info = input_info != nullptr
+                    ? std::make_unique<SampleInfo>(*input_info)
                     : std::make_unique<SampleInfo>();
 
-            const bool valid = in_info == nullptr || in_info->valid();
-            if (valid && in_sample != nullptr) {
+            const bool is_valid_data = input_info == nullptr || input_info->valid();
+            if (is_valid_data && input_sample != nullptr) {
                 if (direction_ == TransformDirection::Serialize) {
-                    const auto encoded = converter_->serialize(*in_sample);
+                    const auto encoded_bytes = converter_->serialize(*input_sample);
                     ProtobufDynamicDataConverter::write_buffer_member(
-                            *out_sample,
-                            buffer_member_,
-                            encoded);
+                            *output_sample,
+                            buffer_member_path_,
+                            encoded_bytes);
                 } else {
-                    const auto raw = ProtobufDynamicDataConverter::read_buffer_member(
-                            *in_sample,
-                            buffer_member_);
-                    converter_->deserialize(raw.data(), raw.size(), *out_sample);
+                    const auto raw_bytes = ProtobufDynamicDataConverter::read_buffer_member(
+                            *input_sample,
+                            buffer_member_path_);
+                    converter_->deserialize(raw_bytes.data(), raw_bytes.size(), *output_sample);
                 }
             }
 
-            output_sample_seq.push_back(out_sample.release());
-            output_info_seq.push_back(out_info.release());
+            output_samples.push_back(output_sample.release());
+            output_infos.push_back(output_info.release());
         }
     }
 
     void return_loan(
-            std::vector<DynamicData*>& sample_seq,
-            std::vector<SampleInfo*>& info_seq) override
+            std::vector<DynamicData*>& loaned_samples,
+            std::vector<SampleInfo*>& loaned_infos) override
     {
-        for (auto* sample : sample_seq) {
+        for (auto* sample : loaned_samples) {
             delete sample;
         }
-        for (auto* info : info_seq) {
+        for (auto* info : loaned_infos) {
             delete info;
         }
-        sample_seq.clear();
-        info_seq.clear();
+        loaned_samples.clear();
+        loaned_infos.clear();
     }
 
 private:
     DynamicType output_type_;
-    std::string buffer_member_;
+    std::string buffer_member_path_;
     TransformDirection direction_ = TransformDirection::Serialize;
     std::unique_ptr<ProtobufDynamicDataConverter> converter_;
 };
 
+/**
+ * @brief Factory registered with RTI Routing Service to instantiate ProtobufTransformation objects.
+ */
 class ProtobufTransformationPlugin : public rti::routing::transf::TransformationPlugin {
 public:
     explicit ProtobufTransformationPlugin(const rti::routing::PropertySet&) {}

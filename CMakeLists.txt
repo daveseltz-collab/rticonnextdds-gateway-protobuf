@@ -3,6 +3,7 @@ project(rticonnextdds_gateway_protobuf VERSION 1.0.0 LANGUAGES CXX)
 
 option(RTIGATEWAY_ENABLE_TESTS "Build unit tests for rtiprotobuftransf" ON)
 option(RTIGATEWAY_ENABLE_EXAMPLES "Install Routing Service Protobuf examples" ON)
+option(RTIGATEWAY_ENABLE_DOCS "Build HTML documentation with Sphinx" OFF)
 
 if(NOT DEFINED CONNEXTDDS_DIR)
     if(DEFINED RTI_CONNEXTDDS_DIR)
@@ -97,6 +98,19 @@ install(DIRECTORY idl/ DESTINATION "${CMAKE_INSTALL_DATADIR}/rti_gateway_protobu
 
 if(RTIGATEWAY_ENABLE_EXAMPLES)
     install(DIRECTORY examples/ DESTINATION "${CMAKE_INSTALL_DATADIR}/rti_gateway_protobuf/examples")
+endif()
+
+if(RTIGATEWAY_ENABLE_DOCS)
+    find_program(SPHINX_EXECUTABLE NAMES sphinx-build REQUIRED)
+    add_custom_target(rtiprotobuftransf_docs ALL
+        COMMAND "${SPHINX_EXECUTABLE}" -b html
+            "${CMAKE_CURRENT_SOURCE_DIR}/doc"
+            "${CMAKE_CURRENT_BINARY_DIR}/doc/html"
+        COMMENT "Building RTI Routing Service Protobuf Transformation HTML documentation"
+    )
+    install(DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/doc/html/"
+        DESTINATION "${CMAKE_INSTALL_DOCDIR}"
+    )
 endif()
 
 if(RTIGATEWAY_ENABLE_TESTS)

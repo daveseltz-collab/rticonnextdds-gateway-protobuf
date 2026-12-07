@@ -12,12 +12,28 @@ It is designed to pair cleanly with byte-envelope transport adapters such as:
 
 ## Documentation
 
-Full documentation (matching the RTI Connext Gateway manual layout):
-- [Welcome / Index](doc/index.md)
-- [1. Introduction](doc/introduction.md)
-- [2. Configuration](doc/configuration.md)
-- [3. Additional Resources & Examples](doc/additional_resources.md)
-- [4. Release Notes](doc/release_notes.md)
+Full documentation (formatted in Sphinx reStructuredText matching the [RTI Routing Service Kafka Adapter](https://community.rti.com/static/documentation/gateway/current/adapters/kafka/index.html) manual):
+
+* [Welcome to RTI Routing Service Protobuf Transformation](doc/index.rst)
+  * [1. Introduction](doc/introduction.rst)
+  * [2. Configuration](doc/configuration.rst)
+    * [2.1. Load the Protobuf Transformation Plugin](doc/configuration.rst#load-the-protobuf-transformation-plugin)
+    * [2.2. Register Protobuf Envelope & User Data Types](doc/configuration.rst#register-protobuf-envelope--user-data-types)
+    * [2.3. Configure QoS](doc/configuration.rst#configure-qos)
+    * [2.4. Route Data from Protobuf to DDS](doc/configuration.rst#route-data-from-protobuf-to-dds)
+    * [2.5. Route Data from DDS to Protobuf](doc/configuration.rst#route-data-from-dds-to-protobuf)
+    * [2.6. Protobuf Transformation Configuration Properties](doc/configuration.rst#protobuf-transformation-configuration-properties)
+  * [3. Additional Resources](doc/additional_resources.rst)
+  * [4. Release Notes](doc/release_notes.rst)
+  * [5. Copyrights](doc/copyright.rst)
+
+### Building HTML Documentation Locally
+
+```sh
+pip install -r doc/requirements.txt
+sphinx-build -b html doc build/doc/html
+```
+*(Or pass `-DRTIGATEWAY_ENABLE_DOCS=ON` when configuring CMake.)*
 
 ## Requirements
 

@@ -1,3 +1,10 @@
+/**
+ * @file ProtobufDynamicDataConverter.cpp
+ * @brief Reflective conversion engine mapping DDS DynamicData structs, unions,
+ *        sequences, and maps to and from Protocol Buffers v3 DynamicMessage
+ *        instances (binary wire format or canonical Proto3 JSON).
+ */
+
 #include "ProtobufDynamicDataConverter.hpp"
 
 #include <dds/core/xtypes/AliasType.hpp>
@@ -35,99 +42,111 @@ using google::protobuf::Message;
 using google::protobuf::OneofDescriptor;
 using google::protobuf::Reflection;
 
+/** Resolves any IDL typedef/alias chain to its underlying concrete DynamicType. */
 const DynamicType& unwrap_alias(const DynamicType& type)
 {
     return rti::core::xtypes::resolve_alias(type);
 }
 
+/** Returns true when `raw_type` is a sequence or array of 8-bit byte/char elements. */
 bool is_byte_collection(const DynamicType& raw_type)
 {
-    const auto& type = unwrap_alias(raw_type);
-    if (type.kind() != TypeKind::SEQUENCE_TYPE && type.kind() != TypeKind::ARRAY_TYPE) {
+    const auto& resolved_type = unwrap_alias(raw_type);
+    if (resolved_type.kind() != TypeKind::SEQUENCE_TYPE &&
+        resolved_type.kind() != TypeKind::ARRAY_TYPE) {
         return false;
     }
-    const auto& elem = unwrap_alias(static_cast<const CollectionType&>(type).content_type());
-    const auto k = elem.kind();
-    return k == TypeKind::OCTET_TYPE || k == TypeKind::UINT_8_TYPE ||
-           k == TypeKind::CHAR_8_TYPE || k == TypeKind::INT_8_TYPE;
+    const auto& element_type = unwrap_alias(
+            static_cast<const CollectionType&>(resolved_type).content_type());
+    const auto element_kind = element_type.kind();
+    return element_kind == TypeKind::OCTET_TYPE || element_kind == TypeKind::UINT_8_TYPE ||
+           element_kind == TypeKind::CHAR_8_TYPE || element_kind == TypeKind::INT_8_TYPE;
 }
 
-std::vector<std::string> split_member_path(const std::string& path)
+/** Splits a dot-delimited member path (e.g. `"payload.data"`) into path segments. */
+std::vector<std::string> split_member_path(const std::string& member_path)
 {
-    std::vector<std::string> parts;
-    std::stringstream ss(path);
-    std::string item;
-    while (std::getline(ss, item, '.')) {
-        if (!item.empty()) {
-            parts.push_back(item);
+    std::vector<std::string> segments;
+    std::stringstream path_stream(member_path);
+    std::string segment;
+    while (std::getline(path_stream, segment, '.')) {
+        if (!segment.empty()) {
+            segments.push_back(segment);
         }
     }
-    if (parts.empty()) {
+    if (segments.empty()) {
         throw std::invalid_argument("buffer_member cannot be empty");
     }
-    return parts;
+    return segments;
 }
 
+/** Walks `segments` from `root_type` and returns the leaf member's DynamicType. */
 const DynamicType& resolve_member_type(
         const DynamicType& root_type,
-        const std::vector<std::string>& path)
+        const std::vector<std::string>& segments)
 {
-    const DynamicType* current = &unwrap_alias(root_type);
-    for (const auto& name : path) {
-        if (current->kind() != TypeKind::STRUCTURE_TYPE) {
-            throw std::invalid_argument("Intermediate path segment is not a struct: " + name);
+    const DynamicType* current_type = &unwrap_alias(root_type);
+    for (const auto& segment : segments) {
+        if (current_type->kind() != TypeKind::STRUCTURE_TYPE) {
+            throw std::invalid_argument("Intermediate path segment is not a struct: " + segment);
         }
-        const auto& st = static_cast<const StructType&>(*current);
-        current = &unwrap_alias(st.member(name).type());
+        const auto& struct_type = static_cast<const StructType&>(*current_type);
+        current_type = &unwrap_alias(struct_type.member(segment).type());
     }
-    return *current;
+    return *current_type;
 }
 
+/** Reads raw bytes from a string or byte-sequence/array member on `sample`. */
 std::vector<std::uint8_t> read_bytes_from_member(
         const DynamicData& sample,
         const std::string& member_name,
         const DynamicType& member_type)
 {
-    const auto& type = unwrap_alias(member_type);
-    if (type.kind() == TypeKind::STRING_TYPE) {
-        const auto s = sample.value<std::string>(member_name);
-        return std::vector<std::uint8_t>(s.begin(), s.end());
+    const auto& resolved_type = unwrap_alias(member_type);
+    if (resolved_type.kind() == TypeKind::STRING_TYPE) {
+        const auto text = sample.value<std::string>(member_name);
+        return std::vector<std::uint8_t>(text.begin(), text.end());
     }
-    if (!is_byte_collection(type)) {
+    if (!is_byte_collection(resolved_type)) {
         throw std::invalid_argument(
                 "Member '" + member_name + "' is not a byte sequence/array or string");
     }
-    const auto& elem = unwrap_alias(static_cast<const CollectionType&>(type).content_type());
-    if (elem.kind() == TypeKind::OCTET_TYPE || elem.kind() == TypeKind::UINT_8_TYPE) {
+    const auto& element_type = unwrap_alias(
+            static_cast<const CollectionType&>(resolved_type).content_type());
+    if (element_type.kind() == TypeKind::OCTET_TYPE ||
+        element_type.kind() == TypeKind::UINT_8_TYPE) {
         return sample.get_values<std::uint8_t>(member_name);
     }
     const auto chars = sample.get_values<char>(member_name);
-    std::vector<std::uint8_t> out(chars.size());
+    std::vector<std::uint8_t> bytes(chars.size());
     if (!chars.empty()) {
-        std::memcpy(out.data(), chars.data(), chars.size());
+        std::memcpy(bytes.data(), chars.data(), chars.size());
     }
-    return out;
+    return bytes;
 }
 
+/** Writes raw bytes into a string or byte-sequence/array member on `sample`. */
 void write_bytes_to_member(
         DynamicData& sample,
         const std::string& member_name,
         const DynamicType& member_type,
         const std::vector<std::uint8_t>& bytes)
 {
-    const auto& type = unwrap_alias(member_type);
-    if (type.kind() == TypeKind::STRING_TYPE) {
+    const auto& resolved_type = unwrap_alias(member_type);
+    if (resolved_type.kind() == TypeKind::STRING_TYPE) {
         sample.value<std::string>(
                 member_name,
                 std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
         return;
     }
-    if (!is_byte_collection(type)) {
+    if (!is_byte_collection(resolved_type)) {
         throw std::invalid_argument(
                 "Member '" + member_name + "' is not a byte sequence/array or string");
     }
-    const auto& elem = unwrap_alias(static_cast<const CollectionType&>(type).content_type());
-    if (elem.kind() == TypeKind::OCTET_TYPE || elem.kind() == TypeKind::UINT_8_TYPE) {
+    const auto& element_type = unwrap_alias(
+            static_cast<const CollectionType&>(resolved_type).content_type());
+    if (element_type.kind() == TypeKind::OCTET_TYPE ||
+        element_type.kind() == TypeKind::UINT_8_TYPE) {
         sample.set_values<std::uint8_t>(member_name, bytes);
         return;
     }
@@ -138,212 +157,219 @@ void write_bytes_to_member(
     sample.set_values<char>(member_name, chars);
 }
 
-int64_t read_dds_int(const DynamicData& dd, const std::string& name, TypeKind k)
+int64_t read_dds_int(const DynamicData& dds_sample, const std::string& member_name, TypeKind type_kind)
 {
-    switch (k.underlying()) {
-    case TypeKind::INT_8_TYPE: return dd.value<int8_t>(name);
-    case TypeKind::CHAR_8_TYPE: return dd.value<char>(name);
+    switch (type_kind.underlying()) {
+    case TypeKind::INT_8_TYPE: return dds_sample.value<int8_t>(member_name);
+    case TypeKind::CHAR_8_TYPE: return dds_sample.value<char>(member_name);
     case TypeKind::OCTET_TYPE:
-    case TypeKind::UINT_8_TYPE: return dd.value<uint8_t>(name);
-    case TypeKind::INT_16_TYPE: return dd.value<int16_t>(name);
-    case TypeKind::UINT_16_TYPE: return dd.value<uint16_t>(name);
+    case TypeKind::UINT_8_TYPE: return dds_sample.value<uint8_t>(member_name);
+    case TypeKind::INT_16_TYPE: return dds_sample.value<int16_t>(member_name);
+    case TypeKind::UINT_16_TYPE: return dds_sample.value<uint16_t>(member_name);
     case TypeKind::INT_32_TYPE:
-    case TypeKind::ENUMERATION_TYPE: return dd.value<int32_t>(name);
-    case TypeKind::UINT_32_TYPE: return dd.value<uint32_t>(name);
-    case TypeKind::INT_64_TYPE: return dd.value<int64_t>(name);
-    case TypeKind::UINT_64_TYPE: return static_cast<int64_t>(dd.value<uint64_t>(name));
+    case TypeKind::ENUMERATION_TYPE: return dds_sample.value<int32_t>(member_name);
+    case TypeKind::UINT_32_TYPE: return dds_sample.value<uint32_t>(member_name);
+    case TypeKind::INT_64_TYPE: return dds_sample.value<int64_t>(member_name);
+    case TypeKind::UINT_64_TYPE: return static_cast<int64_t>(dds_sample.value<uint64_t>(member_name));
     default:
-        throw std::invalid_argument("Unsupported integer conversion for member: " + name);
+        throw std::invalid_argument("Unsupported integer conversion for member: " + member_name);
     }
 }
 
-uint64_t read_dds_uint(const DynamicData& dd, const std::string& name, TypeKind k)
+uint64_t read_dds_uint(const DynamicData& dds_sample, const std::string& member_name, TypeKind type_kind)
 {
-    switch (k.underlying()) {
+    switch (type_kind.underlying()) {
     case TypeKind::OCTET_TYPE:
-    case TypeKind::UINT_8_TYPE: return dd.value<uint8_t>(name);
-    case TypeKind::INT_8_TYPE: return static_cast<uint64_t>(dd.value<int8_t>(name));
-    case TypeKind::CHAR_8_TYPE: return static_cast<uint64_t>(static_cast<unsigned char>(dd.value<char>(name)));
-    case TypeKind::UINT_16_TYPE: return dd.value<uint16_t>(name);
-    case TypeKind::INT_16_TYPE: return static_cast<uint64_t>(dd.value<int16_t>(name));
-    case TypeKind::UINT_32_TYPE: return dd.value<uint32_t>(name);
-    case TypeKind::INT_32_TYPE: return static_cast<uint64_t>(dd.value<int32_t>(name));
-    case TypeKind::UINT_64_TYPE: return dd.value<uint64_t>(name);
-    case TypeKind::INT_64_TYPE: return static_cast<uint64_t>(dd.value<int64_t>(name));
+    case TypeKind::UINT_8_TYPE: return dds_sample.value<uint8_t>(member_name);
+    case TypeKind::INT_8_TYPE: return static_cast<uint64_t>(dds_sample.value<int8_t>(member_name));
+    case TypeKind::CHAR_8_TYPE: return static_cast<uint64_t>(static_cast<unsigned char>(dds_sample.value<char>(member_name)));
+    case TypeKind::UINT_16_TYPE: return dds_sample.value<uint16_t>(member_name);
+    case TypeKind::INT_16_TYPE: return static_cast<uint64_t>(dds_sample.value<int16_t>(member_name));
+    case TypeKind::UINT_32_TYPE: return dds_sample.value<uint32_t>(member_name);
+    case TypeKind::INT_32_TYPE: return static_cast<uint64_t>(dds_sample.value<int32_t>(member_name));
+    case TypeKind::UINT_64_TYPE: return dds_sample.value<uint64_t>(member_name);
+    case TypeKind::INT_64_TYPE: return static_cast<uint64_t>(dds_sample.value<int64_t>(member_name));
     default:
-        throw std::invalid_argument("Unsupported unsigned conversion for member: " + name);
+        throw std::invalid_argument("Unsupported unsigned conversion for member: " + member_name);
     }
 }
 
-double read_dds_double(const DynamicData& dd, const std::string& name, TypeKind k)
+double read_dds_double(const DynamicData& dds_sample, const std::string& member_name, TypeKind type_kind)
 {
-    if (k == TypeKind::FLOAT_64_TYPE) return dd.value<double>(name);
-    if (k == TypeKind::FLOAT_32_TYPE) return dd.value<float>(name);
-    return static_cast<double>(read_dds_int(dd, name, k));
+    if (type_kind == TypeKind::FLOAT_64_TYPE) return dds_sample.value<double>(member_name);
+    if (type_kind == TypeKind::FLOAT_32_TYPE) return dds_sample.value<float>(member_name);
+    return static_cast<double>(read_dds_int(dds_sample, member_name, type_kind));
 }
 
-void write_dds_int(DynamicData& dd, const std::string& name, TypeKind k, int64_t val)
+void write_dds_int(DynamicData& dds_sample, const std::string& member_name, TypeKind type_kind, int64_t value)
 {
-    switch (k.underlying()) {
-    case TypeKind::INT_8_TYPE: dd.value<int8_t>(name, static_cast<int8_t>(val)); break;
-    case TypeKind::CHAR_8_TYPE: dd.value<char>(name, static_cast<char>(val)); break;
+    switch (type_kind.underlying()) {
+    case TypeKind::INT_8_TYPE: dds_sample.value<int8_t>(member_name, static_cast<int8_t>(value)); break;
+    case TypeKind::CHAR_8_TYPE: dds_sample.value<char>(member_name, static_cast<char>(value)); break;
     case TypeKind::OCTET_TYPE:
-    case TypeKind::UINT_8_TYPE: dd.value<uint8_t>(name, static_cast<uint8_t>(val)); break;
-    case TypeKind::INT_16_TYPE: dd.value<int16_t>(name, static_cast<int16_t>(val)); break;
-    case TypeKind::UINT_16_TYPE: dd.value<uint16_t>(name, static_cast<uint16_t>(val)); break;
+    case TypeKind::UINT_8_TYPE: dds_sample.value<uint8_t>(member_name, static_cast<uint8_t>(value)); break;
+    case TypeKind::INT_16_TYPE: dds_sample.value<int16_t>(member_name, static_cast<int16_t>(value)); break;
+    case TypeKind::UINT_16_TYPE: dds_sample.value<uint16_t>(member_name, static_cast<uint16_t>(value)); break;
     case TypeKind::INT_32_TYPE:
-    case TypeKind::ENUMERATION_TYPE: dd.value<int32_t>(name, static_cast<int32_t>(val)); break;
-    case TypeKind::UINT_32_TYPE: dd.value<uint32_t>(name, static_cast<uint32_t>(val)); break;
-    case TypeKind::INT_64_TYPE: dd.value<int64_t>(name, val); break;
-    case TypeKind::UINT_64_TYPE: dd.value<uint64_t>(name, static_cast<uint64_t>(val)); break;
+    case TypeKind::ENUMERATION_TYPE: dds_sample.value<int32_t>(member_name, static_cast<int32_t>(value)); break;
+    case TypeKind::UINT_32_TYPE: dds_sample.value<uint32_t>(member_name, static_cast<uint32_t>(value)); break;
+    case TypeKind::INT_64_TYPE: dds_sample.value<int64_t>(member_name, value); break;
+    case TypeKind::UINT_64_TYPE: dds_sample.value<uint64_t>(member_name, static_cast<uint64_t>(value)); break;
     default:
-        throw std::invalid_argument("Unsupported integer target for member: " + name);
+        throw std::invalid_argument("Unsupported integer target for member: " + member_name);
     }
 }
 
-void write_dds_uint(DynamicData& dd, const std::string& name, TypeKind k, uint64_t val)
+void write_dds_uint(DynamicData& dds_sample, const std::string& member_name, TypeKind type_kind, uint64_t value)
 {
-    write_dds_int(dd, name, k, static_cast<int64_t>(val));
+    write_dds_int(dds_sample, member_name, type_kind, static_cast<int64_t>(value));
 }
 
-void dds_to_pb_message(const DynamicData& dd, Message& msg, google::protobuf::DynamicMessageFactory& factory);
-void pb_to_dds_message(const Message& msg, DynamicData& dd);
+void dds_to_pb_message(
+        const DynamicData& dds_sample,
+        Message& proto_msg,
+        google::protobuf::DynamicMessageFactory& message_factory);
+void pb_to_dds_message(const Message& proto_msg, DynamicData& dds_sample);
 
 void set_singular_pb_field(
-        const DynamicData& dd,
-        const std::string& name,
+        const DynamicData& dds_sample,
+        const std::string& member_name,
         const DynamicType& raw_member_type,
-        Message& msg,
-        const FieldDescriptor* field,
-        google::protobuf::DynamicMessageFactory& factory)
+        Message& proto_msg,
+        const FieldDescriptor* field_desc,
+        google::protobuf::DynamicMessageFactory& message_factory)
 {
-    const auto* refl = msg.GetReflection();
-    const auto& mtype = unwrap_alias(raw_member_type);
-    const auto k = mtype.kind();
+    const auto* reflection = proto_msg.GetReflection();
+    const auto& member_type = unwrap_alias(raw_member_type);
+    const auto type_kind = member_type.kind();
 
-    switch (field->cpp_type()) {
+    switch (field_desc->cpp_type()) {
     case FieldDescriptor::CPPTYPE_INT32:
-        refl->SetInt32(&msg, field, static_cast<int32_t>(read_dds_int(dd, name, k)));
+        reflection->SetInt32(&proto_msg, field_desc, static_cast<int32_t>(read_dds_int(dds_sample, member_name, type_kind)));
         break;
     case FieldDescriptor::CPPTYPE_INT64:
-        refl->SetInt64(&msg, field, read_dds_int(dd, name, k));
+        reflection->SetInt64(&proto_msg, field_desc, read_dds_int(dds_sample, member_name, type_kind));
         break;
     case FieldDescriptor::CPPTYPE_UINT32:
-        refl->SetUInt32(&msg, field, static_cast<uint32_t>(read_dds_uint(dd, name, k)));
+        reflection->SetUInt32(&proto_msg, field_desc, static_cast<uint32_t>(read_dds_uint(dds_sample, member_name, type_kind)));
         break;
     case FieldDescriptor::CPPTYPE_UINT64:
-        refl->SetUInt64(&msg, field, read_dds_uint(dd, name, k));
+        reflection->SetUInt64(&proto_msg, field_desc, read_dds_uint(dds_sample, member_name, type_kind));
         break;
     case FieldDescriptor::CPPTYPE_DOUBLE:
-        refl->SetDouble(&msg, field, read_dds_double(dd, name, k));
+        reflection->SetDouble(&proto_msg, field_desc, read_dds_double(dds_sample, member_name, type_kind));
         break;
     case FieldDescriptor::CPPTYPE_FLOAT:
-        refl->SetFloat(&msg, field, static_cast<float>(read_dds_double(dd, name, k)));
+        reflection->SetFloat(&proto_msg, field_desc, static_cast<float>(read_dds_double(dds_sample, member_name, type_kind)));
         break;
     case FieldDescriptor::CPPTYPE_BOOL:
-        refl->SetBool(&msg, field, dd.value<bool>(name));
+        reflection->SetBool(&proto_msg, field_desc, dds_sample.value<bool>(member_name));
         break;
     case FieldDescriptor::CPPTYPE_ENUM: {
-        const int num = static_cast<int>(read_dds_int(dd, name, k));
-        const auto* ev = field->enum_type()->FindValueByNumber(num);
-        if (ev != nullptr) {
-            refl->SetEnum(&msg, field, ev);
+        const int enum_number = static_cast<int>(read_dds_int(dds_sample, member_name, type_kind));
+        const auto* enum_value = field_desc->enum_type()->FindValueByNumber(enum_number);
+        if (enum_value != nullptr) {
+            reflection->SetEnum(&proto_msg, field_desc, enum_value);
         } else {
-            refl->SetEnumValue(&msg, field, num);
+            reflection->SetEnumValue(&proto_msg, field_desc, enum_number);
         }
         break;
     }
     case FieldDescriptor::CPPTYPE_STRING:
-        if (field->type() == FieldDescriptor::TYPE_BYTES && is_byte_collection(mtype)) {
-            const auto bytes = read_bytes_from_member(dd, name, mtype);
-            refl->SetString(&msg, field, std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+        if (field_desc->type() == FieldDescriptor::TYPE_BYTES && is_byte_collection(member_type)) {
+            const auto bytes = read_bytes_from_member(dds_sample, member_name, member_type);
+            reflection->SetString(
+                    &proto_msg,
+                    field_desc,
+                    std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
         } else {
-            refl->SetString(&msg, field, dd.value<std::string>(name));
+            reflection->SetString(&proto_msg, field_desc, dds_sample.value<std::string>(member_name));
         }
         break;
     case FieldDescriptor::CPPTYPE_MESSAGE: {
-        DynamicData nested = dd.value<DynamicData>(name);
-        Message* sub = refl->MutableMessage(&msg, field, &factory);
-        dds_to_pb_message(nested, *sub, factory);
+        DynamicData nested_sample = dds_sample.value<DynamicData>(member_name);
+        Message* nested_msg = reflection->MutableMessage(&proto_msg, field_desc, &message_factory);
+        dds_to_pb_message(nested_sample, *nested_msg, message_factory);
         break;
     }
     }
 }
 
 void add_repeated_pb_elements(
-        const DynamicData& dd,
-        const std::string& name,
+        const DynamicData& dds_sample,
+        const std::string& member_name,
         const DynamicType& raw_member_type,
-        Message& msg,
-        const FieldDescriptor* field,
-        google::protobuf::DynamicMessageFactory& factory)
+        Message& proto_msg,
+        const FieldDescriptor* field_desc,
+        google::protobuf::DynamicMessageFactory& message_factory)
 {
-    const auto* refl = msg.GetReflection();
-    const auto& ctype = static_cast<const CollectionType&>(unwrap_alias(raw_member_type));
-    const auto& elem_type = unwrap_alias(ctype.content_type());
-    const auto ek = elem_type.kind();
+    const auto* reflection = proto_msg.GetReflection();
+    const auto& collection_type = static_cast<const CollectionType&>(unwrap_alias(raw_member_type));
+    const auto& element_type = unwrap_alias(collection_type.content_type());
+    const auto element_kind = element_type.kind();
 
-    if (field->is_map()) {
-        DynamicData seq = dd.value<DynamicData>(name);
-        const uint32_t count = seq.member_count();
-        const auto* key_f = field->message_type()->FindFieldByName("key");
-        const auto* val_f = field->message_type()->FindFieldByName("value");
-        const auto& pair_st = static_cast<const StructType&>(elem_type);
-        for (uint32_t i = 1; i <= count; ++i) {
-            DynamicData pair_dd = seq.value<DynamicData>(i);
-            Message* entry = refl->AddMessage(&msg, field, &factory);
-            set_singular_pb_field(pair_dd, "key", pair_st.member("key").type(), *entry, key_f, factory);
-            set_singular_pb_field(pair_dd, "value", pair_st.member("value").type(), *entry, val_f, factory);
+    // Protobuf map<K, V> maps to DDS sequence<MapPair> with {key, value} fields
+    if (field_desc->is_map()) {
+        DynamicData sequence_data = dds_sample.value<DynamicData>(member_name);
+        const uint32_t element_count = sequence_data.member_count();
+        const auto* key_field = field_desc->message_type()->FindFieldByName("key");
+        const auto* value_field = field_desc->message_type()->FindFieldByName("value");
+        const auto& pair_struct = static_cast<const StructType&>(element_type);
+        for (uint32_t index = 1; index <= element_count; ++index) {
+            DynamicData pair_sample = sequence_data.value<DynamicData>(index);
+            Message* map_entry = reflection->AddMessage(&proto_msg, field_desc, &message_factory);
+            set_singular_pb_field(pair_sample, "key", pair_struct.member("key").type(), *map_entry, key_field, message_factory);
+            set_singular_pb_field(pair_sample, "value", pair_struct.member("value").type(), *map_entry, value_field, message_factory);
         }
         return;
     }
 
-    switch (field->cpp_type()) {
+    switch (field_desc->cpp_type()) {
     case FieldDescriptor::CPPTYPE_INT32:
-        for (auto v : dd.get_values<int32_t>(name)) refl->AddInt32(&msg, field, v);
+        for (auto item : dds_sample.get_values<int32_t>(member_name)) reflection->AddInt32(&proto_msg, field_desc, item);
         break;
     case FieldDescriptor::CPPTYPE_INT64:
-        for (auto v : dd.get_values<int64_t>(name)) refl->AddInt64(&msg, field, v);
+        for (auto item : dds_sample.get_values<int64_t>(member_name)) reflection->AddInt64(&proto_msg, field_desc, item);
         break;
     case FieldDescriptor::CPPTYPE_UINT32:
-        for (auto v : dd.get_values<uint32_t>(name)) refl->AddUInt32(&msg, field, v);
+        for (auto item : dds_sample.get_values<uint32_t>(member_name)) reflection->AddUInt32(&proto_msg, field_desc, item);
         break;
     case FieldDescriptor::CPPTYPE_UINT64:
-        for (auto v : dd.get_values<uint64_t>(name)) refl->AddUInt64(&msg, field, v);
+        for (auto item : dds_sample.get_values<uint64_t>(member_name)) reflection->AddUInt64(&proto_msg, field_desc, item);
         break;
     case FieldDescriptor::CPPTYPE_DOUBLE:
-        for (auto v : dd.get_values<double>(name)) refl->AddDouble(&msg, field, v);
+        for (auto item : dds_sample.get_values<double>(member_name)) reflection->AddDouble(&proto_msg, field_desc, item);
         break;
     case FieldDescriptor::CPPTYPE_FLOAT:
-        for (auto v : dd.get_values<float>(name)) refl->AddFloat(&msg, field, v);
+        for (auto item : dds_sample.get_values<float>(member_name)) reflection->AddFloat(&proto_msg, field_desc, item);
         break;
     case FieldDescriptor::CPPTYPE_BOOL: {
-        DynamicData seq = dd.value<DynamicData>(name);
-        for (uint32_t i = 1; i <= seq.member_count(); ++i) {
-            refl->AddBool(&msg, field, seq.value<bool>(i));
+        DynamicData sequence_data = dds_sample.value<DynamicData>(member_name);
+        for (uint32_t index = 1; index <= sequence_data.member_count(); ++index) {
+            reflection->AddBool(&proto_msg, field_desc, sequence_data.value<bool>(index));
         }
         break;
     }
     case FieldDescriptor::CPPTYPE_ENUM:
-        for (auto v : dd.get_values<int32_t>(name)) refl->AddEnumValue(&msg, field, v);
+        for (auto item : dds_sample.get_values<int32_t>(member_name)) reflection->AddEnumValue(&proto_msg, field_desc, item);
         break;
     case FieldDescriptor::CPPTYPE_STRING: {
-        DynamicData seq = dd.value<DynamicData>(name);
-        for (uint32_t i = 1; i <= seq.member_count(); ++i) {
-            refl->AddString(&msg, field, seq.value<std::string>(i));
+        DynamicData sequence_data = dds_sample.value<DynamicData>(member_name);
+        for (uint32_t index = 1; index <= sequence_data.member_count(); ++index) {
+            reflection->AddString(&proto_msg, field_desc, sequence_data.value<std::string>(index));
         }
         break;
     }
     case FieldDescriptor::CPPTYPE_MESSAGE: {
-        if (ek != TypeKind::STRUCTURE_TYPE && ek != TypeKind::UNION_TYPE) {
-            throw std::invalid_argument("Repeated message field requires struct/union sequence: " + name);
+        if (element_kind != TypeKind::STRUCTURE_TYPE && element_kind != TypeKind::UNION_TYPE) {
+            throw std::invalid_argument("Repeated message field requires struct/union sequence: " + member_name);
         }
-        DynamicData seq = dd.value<DynamicData>(name);
-        const uint32_t count = seq.member_count();
-        for (uint32_t i = 1; i <= count; ++i) {
-            DynamicData elem_dd = seq.value<DynamicData>(i);
-            Message* sub = refl->AddMessage(&msg, field, &factory);
-            dds_to_pb_message(elem_dd, *sub, factory);
+        DynamicData sequence_data = dds_sample.value<DynamicData>(member_name);
+        const uint32_t element_count = sequence_data.member_count();
+        for (uint32_t index = 1; index <= element_count; ++index) {
+            DynamicData element_sample = sequence_data.value<DynamicData>(index);
+            Message* nested_msg = reflection->AddMessage(&proto_msg, field_desc, &message_factory);
+            dds_to_pb_message(element_sample, *nested_msg, message_factory);
         }
         break;
     }
@@ -351,25 +377,25 @@ void add_repeated_pb_elements(
 }
 
 void dds_to_pb_message(
-        const DynamicData& dd,
-        Message& msg,
-        google::protobuf::DynamicMessageFactory& factory)
+        const DynamicData& dds_sample,
+        Message& proto_msg,
+        google::protobuf::DynamicMessageFactory& message_factory)
 {
-    const auto* desc = msg.GetDescriptor();
-    const auto& raw_type = unwrap_alias(dd.type());
+    const auto* msg_descriptor = proto_msg.GetDescriptor();
+    const auto& raw_type = unwrap_alias(dds_sample.type());
 
     if (raw_type.kind() == TypeKind::UNION_TYPE) {
-        const auto& ut = static_cast<const UnionType&>(raw_type);
-        const auto disc = dd.get_discriminator();
-        const auto idx = ut.find_member_by_label(disc);
-        if (idx == UnionType::INVALID_INDEX) {
+        const auto& union_type = static_cast<const UnionType&>(raw_type);
+        const auto active_label = dds_sample.get_discriminator();
+        const auto member_index = union_type.find_member_by_label(active_label);
+        if (member_index == UnionType::INVALID_INDEX) {
             return;
         }
-        const auto& member = ut.member(idx);
-        const std::string mname(member.name().c_str());
-        const auto* field = desc->FindFieldByName(mname);
-        if (field != nullptr) {
-            set_singular_pb_field(dd, mname, member.type(), msg, field, factory);
+        const auto& member = union_type.member(member_index);
+        const std::string member_name(member.name().c_str());
+        const auto* field_desc = msg_descriptor->FindFieldByName(member_name);
+        if (field_desc != nullptr) {
+            set_singular_pb_field(dds_sample, member_name, member.type(), proto_msg, field_desc, message_factory);
         }
         return;
     }
@@ -378,214 +404,235 @@ void dds_to_pb_message(
         throw std::invalid_argument("DDS sample passed to Protobuf converter must be a struct or union");
     }
 
-    const auto& st = static_cast<const StructType&>(raw_type);
-    for (std::size_t i = 0; i < st.member_count(); ++i) {
-        const auto& member = st.member(static_cast<uint32_t>(i));
-        const std::string mname(member.name().c_str());
-        if (!dd.member_exists(mname)) {
+    const auto& struct_type = static_cast<const StructType&>(raw_type);
+    for (std::size_t index = 0; index < struct_type.member_count(); ++index) {
+        const auto& member = struct_type.member(static_cast<uint32_t>(index));
+        const std::string member_name(member.name().c_str());
+        if (!dds_sample.member_exists(member_name)) {
             continue;
         }
-        const auto& mtype = unwrap_alias(member.type());
+        const auto& member_type = unwrap_alias(member.type());
 
         // Support IDL union member matching a proto3 `oneof` block by name
-        if (mtype.kind() == TypeKind::UNION_TYPE && desc->FindFieldByName(mname) == nullptr) {
-            const auto* oneof = desc->FindOneofByName(mname);
-            if (oneof != nullptr) {
-                DynamicData union_dd = dd.value<DynamicData>(mname);
-                dds_to_pb_message(union_dd, msg, factory);
+        if (member_type.kind() == TypeKind::UNION_TYPE &&
+            msg_descriptor->FindFieldByName(member_name) == nullptr) {
+            const auto* oneof_desc = msg_descriptor->FindOneofByName(member_name);
+            if (oneof_desc != nullptr) {
+                DynamicData union_sample = dds_sample.value<DynamicData>(member_name);
+                dds_to_pb_message(union_sample, proto_msg, message_factory);
                 continue;
             }
         }
 
-        const auto* field = desc->FindFieldByName(mname);
-        if (field == nullptr) {
+        const auto* field_desc = msg_descriptor->FindFieldByName(member_name);
+        if (field_desc == nullptr) {
             continue;
         }
-        if (field->is_repeated()) {
-            add_repeated_pb_elements(dd, mname, mtype, msg, field, factory);
+        if (field_desc->is_repeated()) {
+            add_repeated_pb_elements(dds_sample, member_name, member_type, proto_msg, field_desc, message_factory);
         } else {
-            set_singular_pb_field(dd, mname, mtype, msg, field, factory);
+            set_singular_pb_field(dds_sample, member_name, member_type, proto_msg, field_desc, message_factory);
         }
     }
 }
 
 void set_singular_dds_member(
-        const Message& msg,
-        const FieldDescriptor* field,
-        DynamicData& dd,
-        const std::string& name,
+        const Message& proto_msg,
+        const FieldDescriptor* field_desc,
+        DynamicData& dds_sample,
+        const std::string& member_name,
         const DynamicType& raw_member_type)
 {
-    const auto* refl = msg.GetReflection();
-    const auto& mtype = unwrap_alias(raw_member_type);
-    const auto k = mtype.kind();
+    const auto* reflection = proto_msg.GetReflection();
+    const auto& member_type = unwrap_alias(raw_member_type);
+    const auto type_kind = member_type.kind();
 
-    switch (field->cpp_type()) {
+    switch (field_desc->cpp_type()) {
     case FieldDescriptor::CPPTYPE_INT32:
-        write_dds_int(dd, name, k, refl->GetInt32(msg, field));
+        write_dds_int(dds_sample, member_name, type_kind, reflection->GetInt32(proto_msg, field_desc));
         break;
     case FieldDescriptor::CPPTYPE_INT64:
-        write_dds_int(dd, name, k, refl->GetInt64(msg, field));
+        write_dds_int(dds_sample, member_name, type_kind, reflection->GetInt64(proto_msg, field_desc));
         break;
     case FieldDescriptor::CPPTYPE_UINT32:
-        write_dds_uint(dd, name, k, refl->GetUInt32(msg, field));
+        write_dds_uint(dds_sample, member_name, type_kind, reflection->GetUInt32(proto_msg, field_desc));
         break;
     case FieldDescriptor::CPPTYPE_UINT64:
-        write_dds_uint(dd, name, k, refl->GetUInt64(msg, field));
+        write_dds_uint(dds_sample, member_name, type_kind, reflection->GetUInt64(proto_msg, field_desc));
         break;
     case FieldDescriptor::CPPTYPE_DOUBLE:
-        if (k == TypeKind::FLOAT_32_TYPE) dd.value<float>(name, static_cast<float>(refl->GetDouble(msg, field)));
-        else dd.value<double>(name, refl->GetDouble(msg, field));
+        if (type_kind == TypeKind::FLOAT_32_TYPE) {
+            dds_sample.value<float>(member_name, static_cast<float>(reflection->GetDouble(proto_msg, field_desc)));
+        } else {
+            dds_sample.value<double>(member_name, reflection->GetDouble(proto_msg, field_desc));
+        }
         break;
     case FieldDescriptor::CPPTYPE_FLOAT:
-        if (k == TypeKind::FLOAT_64_TYPE) dd.value<double>(name, refl->GetFloat(msg, field));
-        else dd.value<float>(name, refl->GetFloat(msg, field));
+        if (type_kind == TypeKind::FLOAT_64_TYPE) {
+            dds_sample.value<double>(member_name, reflection->GetFloat(proto_msg, field_desc));
+        } else {
+            dds_sample.value<float>(member_name, reflection->GetFloat(proto_msg, field_desc));
+        }
         break;
     case FieldDescriptor::CPPTYPE_BOOL:
-        dd.value<bool>(name, refl->GetBool(msg, field));
+        dds_sample.value<bool>(member_name, reflection->GetBool(proto_msg, field_desc));
         break;
     case FieldDescriptor::CPPTYPE_ENUM:
-        write_dds_int(dd, name, k, refl->GetEnumValue(msg, field));
+        write_dds_int(dds_sample, member_name, type_kind, reflection->GetEnumValue(proto_msg, field_desc));
         break;
     case FieldDescriptor::CPPTYPE_STRING: {
-        const std::string val = refl->GetString(msg, field);
-        if (is_byte_collection(mtype)) {
+        const std::string text_value = reflection->GetString(proto_msg, field_desc);
+        if (is_byte_collection(member_type)) {
             write_bytes_to_member(
-                    dd,
-                    name,
-                    mtype,
-                    std::vector<std::uint8_t>(val.begin(), val.end()));
+                    dds_sample,
+                    member_name,
+                    member_type,
+                    std::vector<std::uint8_t>(text_value.begin(), text_value.end()));
         } else {
-            dd.value<std::string>(name, val);
+            dds_sample.value<std::string>(member_name, text_value);
         }
         break;
     }
     case FieldDescriptor::CPPTYPE_MESSAGE: {
-        DynamicData nested(mtype);
-        pb_to_dds_message(refl->GetMessage(msg, field), nested);
-        dd.value<DynamicData>(name, nested);
+        DynamicData nested_sample(member_type);
+        pb_to_dds_message(reflection->GetMessage(proto_msg, field_desc), nested_sample);
+        dds_sample.value<DynamicData>(member_name, nested_sample);
         break;
     }
     }
 }
 
 void set_repeated_dds_member(
-        const Message& msg,
-        const FieldDescriptor* field,
-        DynamicData& dd,
-        const std::string& name,
+        const Message& proto_msg,
+        const FieldDescriptor* field_desc,
+        DynamicData& dds_sample,
+        const std::string& member_name,
         const DynamicType& raw_member_type)
 {
-    const auto* refl = msg.GetReflection();
-    const int n = refl->FieldSize(msg, field);
-    if (n == 0) {
+    const auto* reflection = proto_msg.GetReflection();
+    const int element_count = reflection->FieldSize(proto_msg, field_desc);
+    if (element_count == 0) {
         return;
     }
-    const auto& ctype = static_cast<const CollectionType&>(unwrap_alias(raw_member_type));
-    const auto& elem_type = unwrap_alias(ctype.content_type());
+    const auto& collection_type = static_cast<const CollectionType&>(unwrap_alias(raw_member_type));
+    const auto& element_type = unwrap_alias(collection_type.content_type());
 
-    if (field->is_map()) {
-        DynamicData seq(ctype);
-        const auto* key_f = field->message_type()->FindFieldByName("key");
-        const auto* val_f = field->message_type()->FindFieldByName("value");
-        const auto& pair_st = static_cast<const StructType&>(elem_type);
-        for (int i = 0; i < n; ++i) {
-            const auto& entry = refl->GetRepeatedMessage(msg, field, i);
-            DynamicData pair_dd(elem_type);
-            set_singular_dds_member(entry, key_f, pair_dd, "key", pair_st.member("key").type());
-            set_singular_dds_member(entry, val_f, pair_dd, "value", pair_st.member("value").type());
-            seq.value<DynamicData>(static_cast<uint32_t>(i + 1), pair_dd);
+    if (field_desc->is_map()) {
+        DynamicData sequence_data(collection_type);
+        const auto* key_field = field_desc->message_type()->FindFieldByName("key");
+        const auto* value_field = field_desc->message_type()->FindFieldByName("value");
+        const auto& pair_struct = static_cast<const StructType&>(element_type);
+        for (int index = 0; index < element_count; ++index) {
+            const auto& map_entry = reflection->GetRepeatedMessage(proto_msg, field_desc, index);
+            DynamicData pair_sample(element_type);
+            set_singular_dds_member(map_entry, key_field, pair_sample, "key", pair_struct.member("key").type());
+            set_singular_dds_member(map_entry, value_field, pair_sample, "value", pair_struct.member("value").type());
+            sequence_data.value<DynamicData>(static_cast<uint32_t>(index + 1), pair_sample);
         }
-        dd.value<DynamicData>(name, seq);
+        dds_sample.value<DynamicData>(member_name, sequence_data);
         return;
     }
 
-    switch (field->cpp_type()) {
+    switch (field_desc->cpp_type()) {
     case FieldDescriptor::CPPTYPE_INT32: {
-        std::vector<int32_t> vals(static_cast<std::size_t>(n));
-        for (int i = 0; i < n; ++i) vals[static_cast<std::size_t>(i)] = refl->GetRepeatedInt32(msg, field, i);
-        dd.set_values<int32_t>(name, vals);
+        std::vector<int32_t> values(static_cast<std::size_t>(element_count));
+        for (int index = 0; index < element_count; ++index) {
+            values[static_cast<std::size_t>(index)] = reflection->GetRepeatedInt32(proto_msg, field_desc, index);
+        }
+        dds_sample.set_values<int32_t>(member_name, values);
         break;
     }
     case FieldDescriptor::CPPTYPE_INT64: {
-        std::vector<int64_t> vals(static_cast<std::size_t>(n));
-        for (int i = 0; i < n; ++i) vals[static_cast<std::size_t>(i)] = refl->GetRepeatedInt64(msg, field, i);
-        dd.set_values<int64_t>(name, vals);
+        std::vector<int64_t> values(static_cast<std::size_t>(element_count));
+        for (int index = 0; index < element_count; ++index) {
+            values[static_cast<std::size_t>(index)] = reflection->GetRepeatedInt64(proto_msg, field_desc, index);
+        }
+        dds_sample.set_values<int64_t>(member_name, values);
         break;
     }
     case FieldDescriptor::CPPTYPE_UINT32: {
-        std::vector<uint32_t> vals(static_cast<std::size_t>(n));
-        for (int i = 0; i < n; ++i) vals[static_cast<std::size_t>(i)] = refl->GetRepeatedUInt32(msg, field, i);
-        dd.set_values<uint32_t>(name, vals);
+        std::vector<uint32_t> values(static_cast<std::size_t>(element_count));
+        for (int index = 0; index < element_count; ++index) {
+            values[static_cast<std::size_t>(index)] = reflection->GetRepeatedUInt32(proto_msg, field_desc, index);
+        }
+        dds_sample.set_values<uint32_t>(member_name, values);
         break;
     }
     case FieldDescriptor::CPPTYPE_UINT64: {
-        std::vector<uint64_t> vals(static_cast<std::size_t>(n));
-        for (int i = 0; i < n; ++i) vals[static_cast<std::size_t>(i)] = refl->GetRepeatedUInt64(msg, field, i);
-        dd.set_values<uint64_t>(name, vals);
+        std::vector<uint64_t> values(static_cast<std::size_t>(element_count));
+        for (int index = 0; index < element_count; ++index) {
+            values[static_cast<std::size_t>(index)] = reflection->GetRepeatedUInt64(proto_msg, field_desc, index);
+        }
+        dds_sample.set_values<uint64_t>(member_name, values);
         break;
     }
     case FieldDescriptor::CPPTYPE_DOUBLE: {
-        std::vector<double> vals(static_cast<std::size_t>(n));
-        for (int i = 0; i < n; ++i) vals[static_cast<std::size_t>(i)] = refl->GetRepeatedDouble(msg, field, i);
-        dd.set_values<double>(name, vals);
+        std::vector<double> values(static_cast<std::size_t>(element_count));
+        for (int index = 0; index < element_count; ++index) {
+            values[static_cast<std::size_t>(index)] = reflection->GetRepeatedDouble(proto_msg, field_desc, index);
+        }
+        dds_sample.set_values<double>(member_name, values);
         break;
     }
     case FieldDescriptor::CPPTYPE_FLOAT: {
-        std::vector<float> vals(static_cast<std::size_t>(n));
-        for (int i = 0; i < n; ++i) vals[static_cast<std::size_t>(i)] = refl->GetRepeatedFloat(msg, field, i);
-        dd.set_values<float>(name, vals);
+        std::vector<float> values(static_cast<std::size_t>(element_count));
+        for (int index = 0; index < element_count; ++index) {
+            values[static_cast<std::size_t>(index)] = reflection->GetRepeatedFloat(proto_msg, field_desc, index);
+        }
+        dds_sample.set_values<float>(member_name, values);
         break;
     }
     case FieldDescriptor::CPPTYPE_BOOL: {
-        DynamicData seq(ctype);
-        for (int i = 0; i < n; ++i) {
-            seq.value<bool>(static_cast<uint32_t>(i + 1), refl->GetRepeatedBool(msg, field, i));
+        DynamicData sequence_data(collection_type);
+        for (int index = 0; index < element_count; ++index) {
+            sequence_data.value<bool>(static_cast<uint32_t>(index + 1), reflection->GetRepeatedBool(proto_msg, field_desc, index));
         }
-        dd.value<DynamicData>(name, seq);
+        dds_sample.value<DynamicData>(member_name, sequence_data);
         break;
     }
     case FieldDescriptor::CPPTYPE_ENUM: {
-        std::vector<int32_t> vals(static_cast<std::size_t>(n));
-        for (int i = 0; i < n; ++i) vals[static_cast<std::size_t>(i)] = refl->GetRepeatedEnumValue(msg, field, i);
-        dd.set_values<int32_t>(name, vals);
+        std::vector<int32_t> values(static_cast<std::size_t>(element_count));
+        for (int index = 0; index < element_count; ++index) {
+            values[static_cast<std::size_t>(index)] = reflection->GetRepeatedEnumValue(proto_msg, field_desc, index);
+        }
+        dds_sample.set_values<int32_t>(member_name, values);
         break;
     }
     case FieldDescriptor::CPPTYPE_STRING: {
-        DynamicData seq(ctype);
-        for (int i = 0; i < n; ++i) {
-            seq.value<std::string>(static_cast<uint32_t>(i + 1), refl->GetRepeatedString(msg, field, i));
+        DynamicData sequence_data(collection_type);
+        for (int index = 0; index < element_count; ++index) {
+            sequence_data.value<std::string>(static_cast<uint32_t>(index + 1), reflection->GetRepeatedString(proto_msg, field_desc, index));
         }
-        dd.value<DynamicData>(name, seq);
+        dds_sample.value<DynamicData>(member_name, sequence_data);
         break;
     }
     case FieldDescriptor::CPPTYPE_MESSAGE: {
-        DynamicData seq(ctype);
-        for (int i = 0; i < n; ++i) {
-            DynamicData elem_dd(elem_type);
-            pb_to_dds_message(refl->GetRepeatedMessage(msg, field, i), elem_dd);
-            seq.value<DynamicData>(static_cast<uint32_t>(i + 1), elem_dd);
+        DynamicData sequence_data(collection_type);
+        for (int index = 0; index < element_count; ++index) {
+            DynamicData element_sample(element_type);
+            pb_to_dds_message(reflection->GetRepeatedMessage(proto_msg, field_desc, index), element_sample);
+            sequence_data.value<DynamicData>(static_cast<uint32_t>(index + 1), element_sample);
         }
-        dd.value<DynamicData>(name, seq);
+        dds_sample.value<DynamicData>(member_name, sequence_data);
         break;
     }
     }
 }
 
-void pb_to_dds_message(const Message& msg, DynamicData& dd)
+void pb_to_dds_message(const Message& proto_msg, DynamicData& dds_sample)
 {
-    const auto* desc = msg.GetDescriptor();
-    const auto* refl = msg.GetReflection();
-    const auto& raw_type = unwrap_alias(dd.type());
+    const auto* msg_descriptor = proto_msg.GetDescriptor();
+    const auto* reflection = proto_msg.GetReflection();
+    const auto& raw_type = unwrap_alias(dds_sample.type());
 
     if (raw_type.kind() == TypeKind::UNION_TYPE) {
-        const auto& ut = static_cast<const UnionType&>(raw_type);
-        for (std::size_t i = 0; i < ut.member_count(); ++i) {
-            const auto& member = ut.member(static_cast<uint32_t>(i));
-            const std::string mname(member.name().c_str());
-            const auto* field = desc->FindFieldByName(mname);
-            if (field != nullptr && !field->is_repeated() && refl->HasField(msg, field)) {
-                set_singular_dds_member(msg, field, dd, mname, member.type());
+        const auto& union_type = static_cast<const UnionType&>(raw_type);
+        for (std::size_t index = 0; index < union_type.member_count(); ++index) {
+            const auto& member = union_type.member(static_cast<uint32_t>(index));
+            const std::string member_name(member.name().c_str());
+            const auto* field_desc = msg_descriptor->FindFieldByName(member_name);
+            if (field_desc != nullptr && !field_desc->is_repeated() && reflection->HasField(proto_msg, field_desc)) {
+                set_singular_dds_member(proto_msg, field_desc, dds_sample, member_name, member.type());
                 return;
             }
         }
@@ -596,35 +643,36 @@ void pb_to_dds_message(const Message& msg, DynamicData& dd)
         throw std::invalid_argument("Target DDS DynamicData must be a struct or union");
     }
 
-    const auto& st = static_cast<const StructType&>(raw_type);
-    for (std::size_t i = 0; i < st.member_count(); ++i) {
-        const auto& member = st.member(static_cast<uint32_t>(i));
-        const std::string mname(member.name().c_str());
-        const auto& mtype = unwrap_alias(member.type());
+    const auto& struct_type = static_cast<const StructType&>(raw_type);
+    for (std::size_t index = 0; index < struct_type.member_count(); ++index) {
+        const auto& member = struct_type.member(static_cast<uint32_t>(index));
+        const std::string member_name(member.name().c_str());
+        const auto& member_type = unwrap_alias(member.type());
 
-        if (mtype.kind() == TypeKind::UNION_TYPE && desc->FindFieldByName(mname) == nullptr) {
-            const auto* oneof = desc->FindOneofByName(mname);
-            if (oneof != nullptr && refl->HasOneof(msg, oneof)) {
-                DynamicData union_dd(mtype);
-                pb_to_dds_message(msg, union_dd);
-                dd.value<DynamicData>(mname, union_dd);
+        if (member_type.kind() == TypeKind::UNION_TYPE &&
+            msg_descriptor->FindFieldByName(member_name) == nullptr) {
+            const auto* oneof_desc = msg_descriptor->FindOneofByName(member_name);
+            if (oneof_desc != nullptr && reflection->HasOneof(proto_msg, oneof_desc)) {
+                DynamicData union_sample(member_type);
+                pb_to_dds_message(proto_msg, union_sample);
+                dds_sample.value<DynamicData>(member_name, union_sample);
                 continue;
             }
         }
 
-        const auto* field = desc->FindFieldByName(mname);
-        if (field == nullptr) {
+        const auto* field_desc = msg_descriptor->FindFieldByName(member_name);
+        if (field_desc == nullptr) {
             continue;
         }
-        if (field->is_repeated()) {
-            set_repeated_dds_member(msg, field, dd, mname, mtype);
-        } else if (field->has_presence()) {
-            if (refl->HasField(msg, field)) {
-                set_singular_dds_member(msg, field, dd, mname, mtype);
+        if (field_desc->is_repeated()) {
+            set_repeated_dds_member(proto_msg, field_desc, dds_sample, member_name, member_type);
+        } else if (field_desc->has_presence()) {
+            if (reflection->HasField(proto_msg, field_desc)) {
+                set_singular_dds_member(proto_msg, field_desc, dds_sample, member_name, member_type);
             }
         } else {
-            // Implicit presence in proto3: always copy scalar value (0/""/false if unset, or set value)
-            set_singular_dds_member(msg, field, dd, mname, mtype);
+            // Implicit presence in Proto3: always copy scalar value (default or set value)
+            set_singular_dds_member(proto_msg, field_desc, dds_sample, member_name, member_type);
         }
     }
 }
@@ -636,15 +684,15 @@ ProtobufDynamicDataConverter::ProtobufDynamicDataConverter(
         const std::string& message_type,
         WireFormat wire_format)
 {
-    std::ifstream input(descriptor_file, std::ios::binary);
-    if (!input) {
+    std::ifstream file_stream(descriptor_file, std::ios::binary);
+    if (!file_stream) {
         throw std::runtime_error("Cannot open Protobuf descriptor_file: " + descriptor_file);
     }
-    google::protobuf::FileDescriptorSet set;
-    if (!set.ParseFromIstream(&input)) {
+    google::protobuf::FileDescriptorSet descriptor_set;
+    if (!descriptor_set.ParseFromIstream(&file_stream)) {
         throw std::runtime_error("Invalid FileDescriptorSet in: " + descriptor_file);
     }
-    initialize_from_set(set, message_type, wire_format);
+    initialize_from_set(descriptor_set, message_type, wire_format);
 }
 
 ProtobufDynamicDataConverter ProtobufDynamicDataConverter::from_descriptor_set(
@@ -662,12 +710,12 @@ void ProtobufDynamicDataConverter::initialize_from_set(
         const std::string& message_type,
         WireFormat wire_format)
 {
-    pool_ = std::make_shared<google::protobuf::DescriptorPool>();
+    descriptor_pool_ = std::make_shared<google::protobuf::DescriptorPool>();
     for (const auto& file_proto : descriptor_set.file()) {
-        if (pool_->FindFileByName(file_proto.name()) != nullptr) {
+        if (descriptor_pool_->FindFileByName(file_proto.name()) != nullptr) {
             continue;
         }
-        if (pool_->BuildFile(file_proto) == nullptr) {
+        if (descriptor_pool_->BuildFile(file_proto) == nullptr) {
             throw std::runtime_error(
                     "Failed to build Protobuf descriptor for file: " + file_proto.name());
         }
@@ -676,118 +724,118 @@ void ProtobufDynamicDataConverter::initialize_from_set(
     if (!message_type_.empty() && message_type_.front() == '.') {
         message_type_.erase(0, 1);
     }
-    descriptor_ = pool_->FindMessageTypeByName(message_type_);
-    if (descriptor_ == nullptr) {
+    message_descriptor_ = descriptor_pool_->FindMessageTypeByName(message_type_);
+    if (message_descriptor_ == nullptr) {
         throw std::runtime_error(
                 "Protobuf message type '" + message_type_ + "' not found in descriptor set");
     }
-    factory_ = std::make_shared<google::protobuf::DynamicMessageFactory>(pool_.get());
+    message_factory_ = std::make_shared<google::protobuf::DynamicMessageFactory>(descriptor_pool_.get());
     wire_format_ = wire_format;
 }
 
 std::string ProtobufDynamicDataConverter::derive_protobuf_type_name(
         const std::string& dds_type_name)
 {
-    std::string result;
-    result.reserve(dds_type_name.size());
-    for (std::size_t i = 0; i < dds_type_name.size(); ++i) {
-        if (i + 1 < dds_type_name.size() &&
-            dds_type_name[i] == ':' &&
-            dds_type_name[i + 1] == ':') {
-            if (!result.empty()) {
-                result += '.';
+    std::string derived_name;
+    derived_name.reserve(dds_type_name.size());
+    for (std::size_t index = 0; index < dds_type_name.size(); ++index) {
+        if (index + 1 < dds_type_name.size() &&
+            dds_type_name[index] == ':' &&
+            dds_type_name[index + 1] == ':') {
+            if (!derived_name.empty()) {
+                derived_name += '.';
             }
-            ++i;
+            ++index;
         } else {
-            result += dds_type_name[i];
+            derived_name += dds_type_name[index];
         }
     }
-    return result;
+    return derived_name;
 }
 
 std::vector<std::uint8_t> ProtobufDynamicDataConverter::serialize(
         const DynamicData& dds_sample) const
 {
-    std::unique_ptr<Message> message(factory_->GetPrototype(descriptor_)->New());
-    dds_to_pb_message(dds_sample, *message, *factory_);
+    std::unique_ptr<Message> proto_msg(message_factory_->GetPrototype(message_descriptor_)->New());
+    dds_to_pb_message(dds_sample, *proto_msg, *message_factory_);
 
-    std::string encoded;
+    std::string encoded_payload;
     if (wire_format_ == WireFormat::Json) {
-        google::protobuf::util::JsonPrintOptions options;
-        options.preserve_proto_field_names = false;
-        const auto status = google::protobuf::util::MessageToJsonString(*message, &encoded, options);
+        google::protobuf::util::JsonPrintOptions json_options;
+        json_options.preserve_proto_field_names = false;
+        const auto status = google::protobuf::util::MessageToJsonString(*proto_msg, &encoded_payload, json_options);
         if (!status.ok()) {
             throw std::runtime_error("Protobuf JSON serialization failed: " + std::string(status.message()));
         }
     } else {
-        if (!message->SerializeToString(&encoded)) {
+        if (!proto_msg->SerializeToString(&encoded_payload)) {
             throw std::runtime_error("Protobuf binary serialization failed for " + message_type_);
         }
     }
-    return std::vector<std::uint8_t>(encoded.begin(), encoded.end());
+    return std::vector<std::uint8_t>(encoded_payload.begin(), encoded_payload.end());
 }
 
 void ProtobufDynamicDataConverter::deserialize(
-        const std::uint8_t* bytes,
-        std::size_t size,
+        const std::uint8_t* payload_bytes,
+        std::size_t payload_size,
         DynamicData& dds_sample) const
 {
-    std::unique_ptr<Message> message(factory_->GetPrototype(descriptor_)->New());
+    std::unique_ptr<Message> proto_msg(message_factory_->GetPrototype(message_descriptor_)->New());
     if (wire_format_ == WireFormat::Json) {
-        google::protobuf::util::JsonParseOptions options;
-        options.ignore_unknown_fields = true;
-        const std::string text(reinterpret_cast<const char*>(bytes), size);
-        const auto status = google::protobuf::util::JsonStringToMessage(text, message.get(), options);
+        google::protobuf::util::JsonParseOptions json_options;
+        json_options.ignore_unknown_fields = true;
+        const std::string json_text(reinterpret_cast<const char*>(payload_bytes), payload_size);
+        const auto status = google::protobuf::util::JsonStringToMessage(json_text, proto_msg.get(), json_options);
         if (!status.ok()) {
             throw std::runtime_error(
                     "Protobuf JSON deserialization failed: " + std::string(status.message()));
         }
     } else {
-        if (!message->ParseFromArray(bytes, static_cast<int>(size))) {
+        if (!proto_msg->ParseFromArray(payload_bytes, static_cast<int>(payload_size))) {
             throw std::runtime_error("Protobuf binary deserialization failed for " + message_type_);
         }
     }
     dds_sample.clear_all_members();
-    pb_to_dds_message(*message, dds_sample);
+    pb_to_dds_message(*proto_msg, dds_sample);
 }
 
 std::vector<std::uint8_t> ProtobufDynamicDataConverter::read_buffer_member(
-        const DynamicData& container,
-        const std::string& buffer_member)
+        const DynamicData& envelope_sample,
+        const std::string& buffer_member_path)
 {
-    const auto parts = split_member_path(buffer_member);
-    const auto& leaf_type = resolve_member_type(container.type(), parts);
-    if (parts.size() == 1) {
-        return read_bytes_from_member(container, parts[0], leaf_type);
+    const auto segments = split_member_path(buffer_member_path);
+    const auto& leaf_type = resolve_member_type(envelope_sample.type(), segments);
+    if (segments.size() == 1) {
+        return read_bytes_from_member(envelope_sample, segments[0], leaf_type);
     }
-    DynamicData current = container.value<DynamicData>(parts[0]);
-    for (std::size_t i = 1; i + 1 < parts.size(); ++i) {
-        current = current.value<DynamicData>(parts[i]);
+    DynamicData nested_sample = envelope_sample.value<DynamicData>(segments[0]);
+    for (std::size_t index = 1; index + 1 < segments.size(); ++index) {
+        nested_sample = nested_sample.value<DynamicData>(segments[index]);
     }
-    return read_bytes_from_member(current, parts.back(), leaf_type);
+    return read_bytes_from_member(nested_sample, segments.back(), leaf_type);
 }
 
 void ProtobufDynamicDataConverter::write_buffer_member(
-        DynamicData& container,
-        const std::string& buffer_member,
-        const std::vector<std::uint8_t>& bytes)
+        DynamicData& envelope_sample,
+        const std::string& buffer_member_path,
+        const std::vector<std::uint8_t>& payload_bytes)
 {
-    const auto parts = split_member_path(buffer_member);
-    const auto& leaf_type = resolve_member_type(container.type(), parts);
-    if (parts.size() == 1) {
-        write_bytes_to_member(container, parts[0], leaf_type, bytes);
+    const auto segments = split_member_path(buffer_member_path);
+    const auto& leaf_type = resolve_member_type(envelope_sample.type(), segments);
+    if (segments.size() == 1) {
+        write_bytes_to_member(envelope_sample, segments[0], leaf_type, payload_bytes);
         return;
     }
 
-    auto loan = container.loan_value(parts[0]);
+    auto root_loan = envelope_sample.loan_value(segments[0]);
     std::vector<rti::core::xtypes::LoanedDynamicData> nested_loans;
-    nested_loans.reserve(parts.size() - 2);
-    rti::core::xtypes::LoanedDynamicData* active = &loan;
-    for (std::size_t i = 1; i + 1 < parts.size(); ++i) {
-        nested_loans.push_back(active->get().loan_value(parts[i]));
-        active = &nested_loans.back();
+    nested_loans.reserve(segments.size() - 2);
+    rti::core::xtypes::LoanedDynamicData* active_loan = &root_loan;
+    for (std::size_t index = 1; index + 1 < segments.size(); ++index) {
+        nested_loans.push_back(active_loan->get().loan_value(segments[index]));
+        active_loan = &nested_loans.back();
     }
-    write_bytes_to_member(active->get(), parts.back(), leaf_type, bytes);
+    write_bytes_to_member(active_loan->get(), segments.back(), leaf_type, payload_bytes);
 }
 
 } // namespace rti::gateway::protobuf
